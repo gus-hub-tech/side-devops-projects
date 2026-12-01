@@ -36,7 +36,7 @@ From `terraform/`:
 ```bash
 export AWS_PROFILE=assetsync-sso
 terraform init
-terraform plan      # expect: 11 to add, 0 to change, 0 to destroy
+terraform plan      # database, secret, IAM, and possibly the ALB
 terraform apply
 ```
 
@@ -57,6 +57,10 @@ terraform output db_port
 terraform output db_name
 terraform output db_secret_arn
 ```
+
+> `terraform output app_url` returns the **Terraform-managed** ALB
+> (`webapp-cicd-loadbalancer`). If the live ALB was recreated out of band — or
+> you have not applied yet — use the live lookup in step 10 instead.
 
 Then deploy so tasks receive the secret: run the GitHub Actions workflow (push
 to `main`), or follow step 4 in
@@ -343,10 +347,13 @@ aws ecs wait services-stable \
 Then check the app through the ALB:
 
 ```bash
+# The live ALB may be either the Terraform-managed webapp-cicd-loadbalancer or
+# webapp-cicd-alb created by aws_setup.sh, so match the shared name prefix.
 export APP_URL=$(aws elbv2 describe-load-balancers --region "$REGION" \
-  --names webapp-cicd-loadbalancer \
-  --query 'LoadBalancers[0].DNSName' --output text)
+  --query 'LoadBalancers[?starts_with(LoadBalancerName, `webapp-cicd`)].DNSName' \
+  --output text | head -1)
 
+echo "ALB: $APP_URL"
 curl -s "http://$APP_URL/health" | jq '.database'
 curl -s "http://$APP_URL/api/db" | jq
 ```
