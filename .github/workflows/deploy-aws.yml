@@ -19,6 +19,7 @@ env:
   ECS_SERVICE: ${{ secrets.ECS_SERVICE || 'webapp-cicd-service' }}
   ECS_CLUSTER: ${{ secrets.ECS_CLUSTER || 'webapp-cicd-cluster' }}
   ECS_TASK_DEFINITION: ${{ secrets.ECS_TASK_DEFINITION || 'webapp-cicd-task' }}
+  DB_SECRET_NAME: ${{ secrets.DB_SECRET_NAME || 'webapp-cicd/database' }}
 
 jobs:
   test:
@@ -102,6 +103,7 @@ jobs:
         [ -z "$ECS_CLUSTER" ] && { echo "::error::ECS_CLUSTER resolved to empty"; missing=1; }
         [ -z "$ECS_SERVICE" ] && { echo "::error::ECS_SERVICE resolved to empty"; missing=1; }
         [ -z "$ECS_TASK_DEFINITION" ] && { echo "::error::ECS_TASK_DEFINITION resolved to empty"; missing=1; }
+        [ -z "$DB_SECRET_NAME" ] && { echo "::error::DB_SECRET_NAME resolved to empty"; missing=1; }
         exit $missing
 
     - name: Configure AWS credentials
@@ -135,6 +137,35 @@ jobs:
           --task-definition "$ECS_TASK_DEFINITION" \
           --query taskDefinition > task-definition.json
     
+    - name: Inject database connection secret
+      run: |
+        # The secret ARN includes a random suffix, so look it up by name.
+        # Only the execution role can read the value; this step just builds the
+        # references that ECS resolves at task start.
+        SECRET_ARN=$(aws secretsmanager describe-secret \
+          --secret-id "$DB_SECRET_NAME" \
+          --query ARN --output text)
+
+        if [ -z "$SECRET_ARN" ] || [ "$SECRET_ARN" = "None" ]; then
+          echo "::error::Could not resolve secret $DB_SECRET_NAME"
+          exit 1
+        fi
+
+        jq --arg arn "$SECRET_ARN" '
+          (.containerDefinitions[]
+            | select(.name == "webapp")
+            | .secrets) = [
+              {"name": "PGHOST",     "valueFrom": ($arn + ":host::")},
+              {"name": "PGPORT",     "valueFrom": ($arn + ":port::")},
+              {"name": "PGUSER",     "valueFrom": ($arn + ":username::")},
+              {"name": "PGPASSWORD", "valueFrom": ($arn + ":password::")},
+              {"name": "PGDATABASE", "valueFrom": ($arn + ":dbname::")},
+              {"name": "PGSSLMODE",  "valueFrom": ($arn + ":sslmode::")}
+            ]' task-definition.json > task-definition.with-secrets.json
+
+        mv task-definition.with-secrets.json task-definition.json
+        echo "Injected references to $SECRET_ARN"
+
     - name: Fill in the new image ID in the Amazon ECS task definition
       id: task-def
       uses: aws-actions/amazon-ecs-render-task-definition@v1
