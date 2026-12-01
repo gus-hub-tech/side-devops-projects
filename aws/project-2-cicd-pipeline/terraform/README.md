@@ -10,10 +10,17 @@ This configuration codifies the AWS resources created by `../aws-script/aws_setu
 - ECS task execution role
 - GitHub Actions IAM user and its ECS/ECR policy attachments
 - Application Auto Scaling target and CPU target-tracking policy (30%)
-- Lookups (data sources) for the shared `projects-vpc` and its public subnets
+- RDS for PostgreSQL instance, private DB subnet group, and DB security group
+- Secrets Manager secret with the connection details, plus the execution-role
+  policy that lets ECS inject the secret into the task
+- Lookups (data sources) for the shared `projects-vpc` and its public and
+  private subnets
 
 The VPC, subnets, route tables, and internet gateway belong to the shared
-infrastructure and are not managed here.
+infrastructure and are not managed here. The database and secret are **new**
+resources (nothing existed in the account), so they are created rather than
+imported; see `../database/README.md` and `../secrets-manager/README.md` for the
+manual equivalents.
 
 ## Adopt the existing stack
 
@@ -27,9 +34,11 @@ terraform plan
 terraform apply
 ```
 
-Review the plan before applying. It should show imports only — no replacements,
-additions, or changes. The state currently tracks the live task definition
-revision `:25`. If CI registers a newer task definition revision later, update
+Review the plan before applying. The first run imports the existing stack; it
+also **adds** the database, secret, DB network objects, and two IAM policies
+(and recreates the ALB if it was deleted out of band). The state currently
+tracks the live task definition revision `:25`. If CI registers a newer task
+definition revision later, update
 the `:25` in `imports.tf` to the revision Terraform should adopt;
 `ignore_changes` keeps CI in control of revisions while Terraform owns the rest
 of the service configuration.
@@ -45,6 +54,55 @@ The ALB's two Elastic IPs (`webapp-cicd-loadbalancer-az1` / `-az2`) are
 service-managed addresses that AWS allocates automatically for the ALB's public
 subnets. They are not standalone `aws_eip` resources and are deliberately not
 imported here: they follow the load balancer's lifecycle.
+
+## If you created the database by hand
+
+If you followed `../database/README.md` or `../secrets-manager/README.md`
+instead of Terraform, those resources already exist. `terraform apply` would
+then fail with "already exists", so import them into state first. Back the state
+up before you start:
+
+```bash
+cp terraform.tfstate terraform.tfstate.bak
+
+export AWS_PROFILE=assetsync-sso
+export SECRET_ARN=$(aws secretsmanager describe-secret \
+  --secret-id webapp-cicd/database --query ARN --output text)
+export SECRET_VERSION=$(aws secretsmanager list-secret-version-ids \
+  --secret-id webapp-cicd/database \
+  --query 'Versions[?VersionStages[0]==`AWSCURRENT`].VersionId' --output text)
+
+terraform import aws_db_subnet_group.webapp webapp-cicd-db-subnet-group
+terraform import aws_security_group.database sg-06c638daf9edbc1a0
+terraform import aws_security_group_rule.database_from_webapp \
+  sg-06c638daf9edbc1a0_ingress_tcp_5432_5432_sg-0fceddfefa122f5a2
+terraform import aws_db_instance.webapp webapp-cicd-db
+terraform import aws_secretsmanager_secret.database "$SECRET_ARN"
+terraform import aws_secretsmanager_secret_version.database "$SECRET_ARN|$SECRET_VERSION"
+terraform import aws_iam_role_policy.execution_secrets \
+  ecsTaskExecutionRole-webapp-cicd-cluster:ecsTaskExecutionRole-webapp-cicd-cluster-secrets
+terraform import aws_iam_user_policy.github_secrets \
+  github-actions-user:github-actions-secrets
+```
+
+Replace the security group IDs with the ones in your account if they differ.
+
+`random_password.db` cannot be imported (it has no remote identity), so after
+the imports the plan shows **1 to add** (the generated password) and **2 to
+change** (the instance password and the secret version). Applying that rotates
+the database password once and rewrites the secret, which is what keeps RDS and
+Secrets Manager in sync. Running tasks keep the old password until the next
+deployment, so redeploy straight after:
+
+```bash
+terraform apply
+cd ..
+gh workflow run deploy-aws.yml   # or push to main
+```
+
+If you would rather not rotate, keep the manual resources and remove the
+database and secret from the Terraform configuration instead — but then only one
+of the two paths may be used from that point on.
 
 ## AWS credentials
 
@@ -80,11 +138,50 @@ Its secret can only be read when it is created, so Terraform cannot import the
 existing key without replacing it. Rotate keys manually and update the GitHub
 repository secrets (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
 
+## Database and secret
+
+`database.tf` creates:
+
+- `aws_db_subnet_group.webapp` in the private subnets
+- `aws_security_group.database` + an ingress rule for `5432` from the webapp SG
+- `aws_db_instance.webapp` (PostgreSQL 16, `db.t4g.micro`, 20 GiB gp3,
+  encrypted, single-AZ, not publicly accessible)
+
+`secrets.tf` creates the secret `webapp-cicd/database`, its JSON version, the
+execution-role inline policy (`secretsmanager:GetSecretValue`), and a narrow
+`DescribeSecret` policy for the GitHub Actions user.
+
+`random_password.db` generates the password once. It lives in Terraform state,
+so state is now as sensitive as the secret itself.
+
+The `secrets` block in `ecs.tf` documents the intended task definition, but
+`ignore_changes = [container_definitions]` means Terraform does not push it to
+the CI-owned revisions. The deploy workflow injects the same block on every
+deploy (`.github/workflows/deploy-aws.yml`), and the manual equivalent is in
+`../secrets-manager/README.md`.
+
+Useful outputs:
+
+```bash
+terraform output db_address
+terraform output db_port
+terraform output db_name
+terraform output db_secret_arn
+terraform output db_security_group_id
+```
+
+Tuning knobs are in `variables.tf`: `db_instance_class`, `db_multi_az`,
+`db_backup_retention_period`, `db_deletion_protection`, and
+`db_skip_final_snapshot` (default `true` so `destroy` does not leave a snapshot
+that blocks the next apply).
+
 ## State and cleanup
 
 State is local by default. Keep `terraform.tfstate` private and back it up; for
-shared/production use, configure an S3 backend with locking instead.
+shared/production use, configure an S3 backend with locking instead. The state
+contains the generated database password, so treat it like a credential.
 
 `terraform destroy` removes the stack, including the ECR images
-(`force_delete = true`) and the IAM user (`force_destroy = true`, which deletes
-its access keys). That invalidates the secrets currently stored in GitHub.
+(`force_delete = true`), the IAM user (`force_destroy = true`, which deletes its
+access keys), the RDS instance, and the secret. That invalidates the secrets
+currently stored in GitHub.

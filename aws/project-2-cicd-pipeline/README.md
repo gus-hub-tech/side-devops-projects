@@ -19,6 +19,9 @@ deployed to Amazon ECS Fargate by GitHub Actions.
 * An internet-facing Application Load Balancer on port 80, one target group, and
   a stable app URL in the form `http://<alb-dns-name>/`
 * CloudWatch logging for the container
+* An RDS for PostgreSQL database in the shared VPC's private subnets
+* The database connection details in Secrets Manager, injected into the task at
+  start-up (no credentials in the image or repository)
 * A GitHub Actions pipeline that tests, builds, pushes, and deploys on pushes
   to `main` that touch this project
 
@@ -26,9 +29,9 @@ The setup script and Terraform both create the ALB stack. AWS allocates two
 service-managed Elastic IPs for the ALB (one per public subnet); they are owned
 by the load balancer and are not separate resources. Tasks also keep public IPs,
 so direct access on port `3001` still works, but the ALB DNS name is the stable
-URL to use. There is no custom domain or database. ECS Fargate, ECR, and the ALB
-can incur small charges while the stack is running; use the cleanup section when
-finished.
+URL to use. There is no custom domain. ECS Fargate, ECR, the ALB, RDS, and
+Secrets Manager can incur small charges while the stack is running; use the
+cleanup section when finished.
 
 ---
 
@@ -42,11 +45,17 @@ side-devops-projects/
 └── aws/
     └── project-2-cicd-pipeline/
         ├── app.js                  # Express app, middleware, and routes
+        ├── db.js                   # PostgreSQL pool and health check
         ├── server.js               # Listener, PORT validation, shutdown
         ├── test/
         │   ├── app.test.js         # Route, header, and response tests
+        │   ├── db.test.js          # Pool config, health, and error paths
         │   ├── server.test.js      # PORT validation tests
         │   └── shutdown.test.js    # SIGTERM shutdown + in-flight drain tests
+        ├── database/               # RDS PostgreSQL manual + Terraform notes
+        │   └── README.md           # Step-by-step database walkthrough
+        ├── secrets-manager/        # Secrets Manager manual + rotation notes
+        │   └── README.md           # Step-by-step secret walkthrough
         ├── Dockerfile              # node:24-alpine image
         ├── .dockerignore
         ├── package.json
@@ -62,6 +71,8 @@ side-devops-projects/
         │   ├── ecr.tf              # Image repository and lifecycle policy
         │   ├── ecs.tf              # Task definition and service
         │   ├── iam.tf              # Execution role and GitHub Actions user
+        │   ├── database.tf         # RDS instance, subnet group, DB security group
+        │   ├── secrets.tf          # Secret, secret version, and IAM read policy
         │   ├── logs.tf             # CloudWatch log group
         │   ├── imports.tf          # Adopt the resources created by aws_setup.sh
         │   ├── variables.tf
@@ -83,8 +94,9 @@ projects in the monorepo do not trigger this pipeline. A manual
   uses Node 24)
 * [Docker](https://www.docker.com/products/docker-desktop)
 * [AWS CLI](https://aws.amazon.com/cli/) v2, configured with credentials
-* [`jq`](https://jqlang.github.io/jq/) — `aws_setup.sh` uses it to read the
-  generated access keys
+* [`jq`](https://jqlang.github.io/jq/) — `aws_setup.sh` and the manual database
+  walkthrough use it to build JSON
+* `openssl` — generates the database password in the manual walkthrough
 * [Git](https://git-scm.com/)
 * A GitHub account and an AWS account
 
@@ -160,6 +172,17 @@ The image uses `npm ci --omit=dev`, so only production dependencies are
 installed. `.dockerignore` keeps `node_modules`, `.git`, logs, the README, and
 the setup script out of the build context.
 
+> **Building on an ARM machine** (Apple Silicon, Graviton EC2): the Fargate task
+> defaults to `X86_64`, so a plain `docker build` produces an image that exits
+> with code `255` and "exec format error". Build for the task's architecture:
+>
+> ```bash
+> docker build --platform linux/amd64 -t my-webapp .
+> ```
+>
+> Docker Desktop does this automatically; on Linux you may need
+> `docker run --privileged --rm tonistiigi/binfmt --install amd64` first.
+
 ---
 
 ## ✅ Step 3: Create the AWS Infrastructure
@@ -189,7 +212,9 @@ or reuses the following resources:
 
 The script is designed to be re-runnable: existing resources are detected and
 reused. Note that it registers a new task definition revision each time it runs,
-and it creates new access keys only if the IAM user has fewer than two.
+and it creates new access keys only if the IAM user has fewer than two. It does
+**not** create the database or the Secrets Manager secret; those are added in
+[Step 7](#-step-7-add-the-database-and-secrets) or with Terraform.
 
 ### VPC and subnet behavior
 
@@ -386,6 +411,7 @@ for anything that needs a stable URL (a Route 53 record can be added later).
 | `GET /health` | JSON health payload with status, uptime, version, environment, and time |
 | `GET /api/info` | JSON runtime details (app, version, environment, hostname, Node version, uptime, start time, timestamp) |
 | `GET /api/version` | JSON app name, version, and environment |
+| `GET /api/db` | Read-only PostgreSQL round-trip (`version()`, `current_database()`, `now()`); `503` when no DB is configured |
 | `GET /favicon.ico` | Empty `204` response |
 | Anything else | JSON `404` listing the valid routes |
 
@@ -402,6 +428,12 @@ The service reads these environment variables:
 | `PORT` | `3001` | Must be an integer from `1` to `65535`; invalid values exit immediately |
 | `HOST` | `0.0.0.0` | Bind address; `0.0.0.0` is required inside a container |
 | `ENVIRONMENT` | `development` | Displayed on the dashboard and in the API responses; the ECS task definition sets it to `production` |
+| `PGHOST` | none | RDS endpoint, injected from Secrets Manager |
+| `PGPORT` | `5432` | PostgreSQL port, injected from Secrets Manager |
+| `PGUSER` | none | Database user, injected from Secrets Manager |
+| `PGPASSWORD` | none | Database password, injected from Secrets Manager |
+| `PGDATABASE` | none | Database name, injected from Secrets Manager |
+| `PGSSLMODE` | none | `require` enables TLS without CA verification; `verify-full` verifies it |
 
 Other behavior:
 
@@ -418,7 +450,69 @@ Other behavior:
   prove an in-flight request completes. It returns 404 in production.
 * Keeps idle connections open slightly longer than the typical 60-second load
   balancer timeout (`keepAliveTimeout` 65s, `headersTimeout` 66s).
-* Has no database or external service dependency.
+* Connects to PostgreSQL with a lazy `pg` pool. When the `PG*` variables are
+  absent (local runs and tests), `/health` reports
+  `"database": {"status": "not-configured"}` and stays healthy. When they are
+  present, health fails with `503` if the database is unreachable.
+* Closes the database pool during graceful shutdown.
+
+---
+
+## ✅ Step 7: Add the Database and Secrets
+
+The database and its credentials are new infrastructure (the ECS/ALB stack was
+created by hand first). Two guides cover the same resources, one manual and one
+with Terraform:
+
+* [`database/README.md`](database/README.md) — RDS PostgreSQL, private subnet
+  group, DB security group, connection verification, cleanup.
+* [`secrets-manager/README.md`](secrets-manager/README.md) — secret JSON shape,
+  IAM permissions, task-definition wiring, rotation, troubleshooting.
+
+### Provision with Terraform
+
+```bash
+cd terraform
+export AWS_PROFILE=assetsync-sso
+terraform plan      # expect the database, secret, IAM, and ALB changes
+terraform apply
+```
+
+The apply creates:
+
+* `webapp-cicd-db` — PostgreSQL 16, `db.t4g.micro`, 20 GiB gp3, encrypted,
+  single-AZ, 7-day backups, not publicly accessible
+* `webapp-cicd-db-subnet-group` — the two private subnets
+* `webapp-cicd-db-sg` — inbound `5432` only from `webapp-cicd-sg`
+* `webapp-cicd/database` — the connection JSON in Secrets Manager
+* Execution-role and GitHub Actions policies for reading/describing the secret
+
+Then deploy so tasks receive the secret. Run the workflow (push to `main`, or
+**Actions → Deploy to AWS ECS → Run workflow**); it registers a new
+task-definition revision with the `secrets` block and updates the service.
+
+`aws ecs update-service --force-new-deployment` alone only restarts the
+**existing** revision and does not add the secret references. For a manual
+registration without CI, follow step 4 in
+[`secrets-manager/README.md`](secrets-manager/README.md#4-wire-it-into-the-task-definition).
+
+### Verify
+
+```bash
+export APP_URL=$(aws elbv2 describe-load-balancers --region af-south-1 \
+  --names webapp-cicd-loadbalancer \
+  --query 'LoadBalancers[0].DNSName' --output text)
+
+curl -s "http://$APP_URL/health" | jq '.database'
+curl -s "http://$APP_URL/api/db" | jq
+```
+
+`/health` should show `"status": "up"` and `/api/db` should return the
+PostgreSQL version and the `webapp` database name.
+
+> The deploy workflow injects the `secrets` block into every task-definition
+> revision it registers, so the references survive future deploys. Set the
+> optional `DB_SECRET_NAME` repository secret only if you rename the secret.
 
 ---
 
@@ -442,13 +536,20 @@ minutes because the workflow waits for the ECS service to stabilize.
 * **Amazon ECS Fargate** — runs the service on serverless compute
   (`awsvpc` networking, `256` CPU units, `512` MiB memory, one task).
 * **CloudWatch Logs** — captures container stdout in `/ecs/webapp-cicd-task`.
-* **IAM** — an ECS task execution role for pulling images and writing logs, and
-  a GitHub Actions user with ECS and ECR permissions.
-* **EC2 security group** — allows inbound TCP `3001` from anywhere.
+* **Amazon RDS for PostgreSQL** — private `db.t4g.micro` instance in the shared
+  VPC's private subnets, reachable only from the task security group.
+* **AWS Secrets Manager** — stores the database connection JSON as
+  `webapp-cicd/database`; ECS injects individual keys as `PG*` variables.
+* **IAM** — an ECS task execution role for pulling images, writing logs, and
+  reading the secret, and a GitHub Actions user with ECS, ECR, and
+  `DescribeSecret` permissions.
+* **EC2 security groups** — `webapp-cicd-sg` allows inbound TCP `80`/`3001`;
+  `webapp-cicd-db-sg` allows `5432` only from `webapp-cicd-sg`.
 * **Existing VPC/subnets** — the script reuses networking rather than creating
-  a new VPC.
+  a new VPC; the database uses the private subnets.
 * **Terraform** — codifies the same resources in `terraform/` and can adopt the
-  live stack with import blocks for day-two management.
+  live stack with import blocks for day-two management. The database and secret
+  are new resources, so they are created rather than imported.
 
 ---
 
@@ -573,9 +674,19 @@ Two limitations to be aware of:
 
 ### Monitoring
 
-CloudWatch Logs is already configured. The setup script does not create alarms;
-add CloudWatch alarms for CPU, memory, or task health if you want proactive
-alerting.
+CloudWatch Logs is configured by the setup script and Terraform. Application
+Auto Scaling also created two target-tracking alarms for the service:
+
+| Alarm | Metric | Threshold |
+| --- | --- | --- |
+| `...AlarmHigh...` | ECS `CPUUtilization` (service average) | `> 30%` for 3 × 60s |
+| `...AlarmLow...` | ECS `CPUUtilization` (service average) | `< 27%` for 15 × 60s |
+
+These are **service-level** metrics aggregated across the tasks, not metrics
+from an EC2 host (the service is Fargate). The auto-generated dashboard
+`TargetTrackingwebapp-cicd` currently plots the scale-in alarm only. Add ALB
+(`HTTPCode_ELB_5XX_Count`, `TargetResponseTime`) and RDS
+(`DatabaseConnections`, `FreeStorageSpace`) alarms if you want broader coverage.
 
 ---
 
@@ -591,6 +702,10 @@ TASK_FAMILY=webapp-cicd-task
 ECR_REPO=my-webapp
 LOG_GROUP=/ecs/webapp-cicd-task
 SG_NAME=webapp-cicd-sg
+DB_IDENTIFIER=webapp-cicd-db
+DB_SG_NAME=webapp-cicd-db-sg
+DB_SUBNET_GROUP=webapp-cicd-db-subnet-group
+DB_SECRET=webapp-cicd/database
 EXEC_ROLE=ecsTaskExecutionRole-webapp-cicd-cluster
 GH_USER=github-actions-user
 
@@ -602,6 +717,20 @@ aws ecs delete-service --cluster "$CLUSTER" --service "$SERVICE" \
 aws ecs wait services-inactive --cluster "$CLUSTER" --services "$SERVICE" \
   --region "$REGION"
 aws ecs delete-cluster --cluster "$CLUSTER" --region "$REGION"
+
+# Delete the database, its secret, and its network objects
+aws rds delete-db-instance --db-instance-identifier "$DB_IDENTIFIER" \
+  --skip-final-snapshot --delete-automated-backups --region "$REGION"
+aws rds wait db-instance-deleted \
+  --db-instance-identifier "$DB_IDENTIFIER" --region "$REGION"
+aws secretsmanager delete-secret --secret-id "$DB_SECRET" \
+  --force-delete-without-recovery --region "$REGION"
+DB_SG_ID=$(aws ec2 describe-security-groups --region "$REGION" \
+  --filters "Name=group-name,Values=$DB_SG_NAME" \
+  --query 'SecurityGroups[0].GroupId' --output text)
+aws ec2 delete-security-group --group-id "$DB_SG_ID" --region "$REGION"
+aws rds delete-db-subnet-group --db-subnet-group-name "$DB_SUBNET_GROUP" \
+  --region "$REGION"
 
 # Deregister the task definition revisions
 aws ecs list-task-definitions --family-prefix "$TASK_FAMILY" \
@@ -629,9 +758,13 @@ aws iam detach-user-policy --user-name "$GH_USER" \
   --policy-arn arn:aws:iam::aws:policy/AmazonECS_FullAccess
 aws iam detach-user-policy --user-name "$GH_USER" \
   --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryFullAccess
+aws iam delete-user-policy --user-name "$GH_USER" \
+  --policy-name github-actions-secrets
 aws iam delete-user --user-name "$GH_USER"
 
 # Delete the ECS task execution role
+aws iam delete-role-policy --role-name "$EXEC_ROLE" \
+  --policy-name "${EXEC_ROLE}-secrets"
 aws iam detach-role-policy --role-name "$EXEC_ROLE" \
   --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 aws iam delete-role --role-name "$EXEC_ROLE"
@@ -659,6 +792,12 @@ and try again.
 * Reading application logs and troubleshooting an ECS deployment
 * Codifying the live stack with Terraform import blocks and managing ECR image
   retention with a lifecycle policy
+* Provisioning RDS PostgreSQL in private subnets and keeping it off the public
+  internet
+* Injecting Secrets Manager values into an ECS task without baking credentials
+  into the image
+* Adding a database health check and a read-only round-trip endpoint, with
+  tests for the configured, unconfigured, and failing paths
 
 ## 🚀 Next Steps
 
@@ -672,6 +811,6 @@ and try again.
 * ~~Add an Application Load Balancer and a stable DNS name~~ ✅ Complete (ALB DNS; no custom domain yet)
 * ~~Add lifecycle policies to the ECR repository to clean up old images~~ ✅ Complete
 * Try blue/green deployments with CodeDeploy
-* Add a database and store connection details in Secrets Manager
-* Add CloudWatch alarms and a dashboard
+* ~~Add a database and store connection details in Secrets Manager~~ ✅ Complete
+* ~~Add CloudWatch alarms and a dashboard~~ ✅ Complete
 * Move on to **Project 3: Kubernetes Orchestration**
