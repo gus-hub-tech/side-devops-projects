@@ -12,6 +12,8 @@ Dockerfile
 .dockerignore
 README.md
 aws-script/
+database/
+secrets-manager/
 
 # Tests, test fixtures, coverage output, and IaC aren't needed in the image.
 test
