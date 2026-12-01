@@ -2,8 +2,12 @@ const crypto = require('crypto');
 const express = require('express');
 const os = require('os');
 const pkg = require('./package.json');
+const { db } = require('./db');
 
 const app = express();
+
+// Routes read the pool through req.app.locals so tests can swap in a fake.
+app.locals.db = db;
 
 // The dashboard is the only HTML we serve; keep the default framework header
 // and any injected markup out of responses.
@@ -24,6 +28,7 @@ const ROUTES = [
   { path: '/health', description: 'Health probe' },
   { path: '/api/info', description: 'Runtime details' },
   { path: '/api/version', description: 'App name and version' },
+  { path: '/api/db', description: 'Database connection details' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -466,14 +471,43 @@ app.get('/favicon.ico', (req, res) => {
   res.status(204).end();
 });
 
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'healthy',
+app.get('/health', async (req, res) => {
+  const database = await req.app.locals.db.check();
+  const healthy = database.status !== 'down';
+
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'healthy' : 'degraded',
     uptimeSeconds: uptimeSeconds(),
     version: APP_VERSION,
     environment: ENVIRONMENT,
     time: new Date().toISOString(),
+    database,
   });
+});
+
+// Proves the task can actually reach RDS, not just that credentials were
+// injected. Read-only on purpose: no schema is required to verify connectivity.
+app.get('/api/db', async (req, res) => {
+  const database = req.app.locals.db;
+
+  if (!database.configured) {
+    return res.status(503).json({
+      error: 'Database not configured',
+      hint: 'Set PGHOST, PGUSER, and PGDATABASE (normally injected from Secrets Manager)',
+    });
+  }
+
+  try {
+    const result = await database.query(
+      'SELECT version() AS version, current_database() AS name, now() AS time'
+    );
+    res.json({ status: 'ok', ...result.rows[0] });
+  } catch (err) {
+    res.status(503).json({
+      error: 'Database unavailable',
+      code: err.code || 'ERROR',
+    });
+  }
 });
 
 app.get('/api/info', (req, res) => {

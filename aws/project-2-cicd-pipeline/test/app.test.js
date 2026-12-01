@@ -98,3 +98,95 @@ test('an invalid incoming request ID is replaced with a UUID', async () => {
 
   assert.match(res.headers['x-request-id'], UUID_RE);
 });
+
+// ---------------------------------------------------------------------------
+// Database routes
+// ---------------------------------------------------------------------------
+
+async function withDb(stub, fn) {
+  const original = app.locals.db;
+  app.locals.db = stub;
+  try {
+    return await fn();
+  } finally {
+    app.locals.db = original;
+  }
+}
+
+test('GET /api/db returns 503 when no database is configured', async () => {
+  const res = await withDb(
+    { configured: false, check: async () => ({ status: 'not-configured' }) },
+    () => request(app).get('/api/db').expect(503)
+  );
+
+  assert.equal(res.body.error, 'Database not configured');
+  assert.match(res.body.hint, /PGHOST/);
+});
+
+test('GET /health reports the database as up', async () => {
+  const res = await withDb(
+    {
+      configured: true,
+      check: async () => ({ status: 'up', latencyMs: 4 }),
+    },
+    () => request(app).get('/health').expect(200)
+  );
+
+  assert.equal(res.body.status, 'healthy');
+  assert.deepEqual(res.body.database, { status: 'up', latencyMs: 4 });
+});
+
+test('GET /health returns 503 when the database is down', async () => {
+  const res = await withDb(
+    {
+      configured: true,
+      check: async () => ({ status: 'down', error: 'ECONNREFUSED' }),
+    },
+    () => request(app).get('/health').expect(503)
+  );
+
+  assert.equal(res.body.status, 'degraded');
+  assert.equal(res.body.database.error, 'ECONNREFUSED');
+});
+
+test('GET /api/db returns the server version when the query succeeds', async () => {
+  const row = {
+    version: 'PostgreSQL 16.4 on aarch64',
+    name: 'webapp',
+    time: '2026-12-01T00:00:00.000Z',
+  };
+
+  const res = await withDb(
+    {
+      configured: true,
+      check: async () => ({ status: 'up' }),
+      query: async (sql) => {
+        assert.match(sql, /SELECT version\(\)/);
+        return { rows: [row] };
+      },
+    },
+    () => request(app).get('/api/db').expect(200)
+  );
+
+  assert.deepEqual(res.body, { status: 'ok', ...row });
+});
+
+test('GET /api/db returns 503 when the query fails', async () => {
+  const res = await withDb(
+    {
+      configured: true,
+      check: async () => ({ status: 'up' }),
+      query: async () => {
+        const err = new Error('connection refused');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+    },
+    () => request(app).get('/api/db').expect(503)
+  );
+
+  assert.deepEqual(res.body, {
+    error: 'Database unavailable',
+    code: 'ECONNREFUSED',
+  });
+});

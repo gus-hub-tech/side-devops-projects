@@ -14,6 +14,7 @@ const ENVIRONMENT = process.env.ENVIRONMENT || 'development';
 
 // Importing the app has no side effects, so tests can use it directly.
 const app = require('./app');
+const { db } = require('./db');
 
 const server = app.listen(PORT, HOST, () => {
   console.log(`App running on http://${HOST}:${PORT}`);
@@ -53,12 +54,19 @@ function shutdown(signal, exitCode = 0) {
   }, 10000);
   forceTimer.unref();
 
-  server.close((err) => {
+  server.close(async (err) => {
     clearTimeout(forceTimer);
     if (err) {
       console.error('Error closing HTTP server:', err);
       process.exit(1);
     }
+
+    try {
+      await db.close();
+    } catch (dbErr) {
+      console.error('Error closing database pool:', dbErr.message);
+    }
+
     console.log('HTTP server closed.');
     process.exit(exitCode);
   });
