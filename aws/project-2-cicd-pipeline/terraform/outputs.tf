@@ -79,3 +79,33 @@ output "app_url_hint" {
   description = "How to find the app URL after deployment"
   value       = "aws elbv2 describe-load-balancers --region ${var.aws_region} --query 'LoadBalancers[?LoadBalancerName==`${var.alb_name}`].DNSName' --output text"
 }
+
+output "db_instance_identifier" {
+  description = "RDS instance identifier"
+  value       = aws_db_instance.webapp.identifier
+}
+
+output "db_address" {
+  description = "RDS hostname (private; reachable only inside the VPC)"
+  value       = aws_db_instance.webapp.address
+}
+
+output "db_port" {
+  description = "PostgreSQL port"
+  value       = aws_db_instance.webapp.port
+}
+
+output "db_name" {
+  description = "Database name created inside the instance"
+  value       = aws_db_instance.webapp.db_name
+}
+
+output "db_secret_arn" {
+  description = "ARN of the Secrets Manager secret with the connection details"
+  value       = aws_secretsmanager_secret.database.arn
+}
+
+output "db_security_group_id" {
+  description = "Security group attached to the RDS instance"
+  value       = aws_security_group.database.id
+}

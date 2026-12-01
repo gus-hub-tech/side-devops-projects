@@ -31,3 +31,20 @@ autoscaling_scale_in_cooldown  = 60
 # account ID needs to be stored here. Defaults to the tag that was live when
 # the stack was adopted; the deploy workflow registers later revisions.
 # container_image_tag = "<tag>"
+
+# Database and secret (all defaults match ../database and ../secrets-manager).
+db_identifier              = "webapp-cicd-db"
+db_name                    = "webapp"
+db_username                = "webapp"
+db_port                    = 5432
+db_instance_class          = "db.t4g.micro"
+db_engine_version          = "16"
+db_allocated_storage       = 20
+db_max_allocated_storage   = 100
+db_multi_az                = false
+db_backup_retention_period = 7
+db_deletion_protection     = false
+db_skip_final_snapshot     = true
+db_subnet_group_name       = "webapp-cicd-db-subnet-group"
+db_security_group_name     = "webapp-cicd-db-sg"
+db_secret_name             = "webapp-cicd/database"

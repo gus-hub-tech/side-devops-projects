@@ -24,3 +24,18 @@ data "aws_subnets" "public" {
     values = ["${var.vpc_name}-subnet-public*"]
   }
 }
+
+# The database lives in the private subnets. They have no route to the internet
+# (no NAT gateway), which is fine: only the webapp tasks need to reach RDS, and
+# that traffic stays inside the VPC. Tags match "<vpc>-subnet-private*".
+data "aws_subnets" "private" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.projects.id]
+  }
+
+  filter {
+    name   = "tag:Name"
+    values = ["${var.vpc_name}-subnet-private*"]
+  }
+}

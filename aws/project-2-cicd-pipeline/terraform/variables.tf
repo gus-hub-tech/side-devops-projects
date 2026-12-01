@@ -165,3 +165,95 @@ variable "environment" {
   type        = string
   default     = "production"
 }
+
+# --- Database (RDS PostgreSQL) ---------------------------------------------
+
+variable "db_identifier" {
+  description = "RDS instance identifier"
+  type        = string
+  default     = "webapp-cicd-db"
+}
+
+variable "db_name" {
+  description = "Initial database name created inside the RDS instance"
+  type        = string
+  default     = "webapp"
+}
+
+variable "db_username" {
+  description = "Master username for the RDS instance"
+  type        = string
+  default     = "webapp"
+}
+
+variable "db_port" {
+  description = "PostgreSQL port"
+  type        = number
+  default     = 5432
+}
+
+variable "db_instance_class" {
+  description = "RDS instance class"
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "db_engine_version" {
+  description = "PostgreSQL major version (minor upgrades are automatic)"
+  type        = string
+  default     = "16"
+}
+
+variable "db_allocated_storage" {
+  description = "Initial storage in GiB"
+  type        = number
+  default     = 20
+}
+
+variable "db_max_allocated_storage" {
+  description = "Upper limit for RDS storage autoscaling in GiB"
+  type        = number
+  default     = 100
+}
+
+variable "db_multi_az" {
+  description = "Run a standby in a second AZ (costs roughly twice as much)"
+  type        = bool
+  default     = false
+}
+
+variable "db_backup_retention_period" {
+  description = "Automated backup retention in days"
+  type        = number
+  default     = 7
+}
+
+variable "db_deletion_protection" {
+  description = "Block accidental deletion of the database"
+  type        = bool
+  default     = false
+}
+
+variable "db_skip_final_snapshot" {
+  description = "Skip the final snapshot on destroy (true keeps cleanup simple)"
+  type        = bool
+  default     = true
+}
+
+variable "db_subnet_group_name" {
+  description = "DB subnet group name"
+  type        = string
+  default     = "webapp-cicd-db-subnet-group"
+}
+
+variable "db_security_group_name" {
+  description = "Security group attached to the RDS instance"
+  type        = string
+  default     = "webapp-cicd-db-sg"
+}
+
+variable "db_secret_name" {
+  description = "Secrets Manager secret holding the database connection details"
+  type        = string
+  default     = "webapp-cicd/database"
+}

@@ -36,6 +36,37 @@ resource "aws_ecs_task_definition" "webapp" {
         }
       ]
 
+      # Injected by the ECS execution role at task start. The app reads these
+      # PG* variables through ../db.js. CI registers later revisions (see
+      # .github/workflows/deploy-aws.yml), which re-applies this block, so the
+      # live task definition always carries the secret references.
+      secrets = [
+        {
+          name      = "PGHOST"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:host::"
+        },
+        {
+          name      = "PGPORT"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:port::"
+        },
+        {
+          name      = "PGUSER"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:username::"
+        },
+        {
+          name      = "PGPASSWORD"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:password::"
+        },
+        {
+          name      = "PGDATABASE"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:dbname::"
+        },
+        {
+          name      = "PGSSLMODE"
+          valueFrom = "${aws_secretsmanager_secret.database.arn}:sslmode::"
+        }
+      ]
+
       mountPoints    = []
       volumesFrom    = []
       systemControls = []
